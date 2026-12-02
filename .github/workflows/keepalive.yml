@@ -1,22 +1,32 @@
 name: Keep Supabase awake
 
-# Free-tier Supabase projects pause after 7 days with no API activity, and
-# un-pausing is a manual click in the dashboard — until someone notices, the
-# landing page, the tracker and login are all down together. One real REST
-# request resets that clock, so this fires a cheap one every other day.
+# Free-plan Supabase projects are paused when they get too little user database
+# activity over a rolling 7 days, and un-pausing is a manual click in the
+# dashboard: until someone notices, the landing page, the tracker and login are
+# all down together.
+#
+# WHY THIS RUNS EVERY 6 HOURS (changed 2 Dec 2026): the first version sent ONE
+# read every other day. It passed every run, yet the project was paused anyway
+# between 27 Oct (last good read, HTTP 200) and 29 Oct (host gone) and stayed
+# down until 2 Dec. Supabase does not publish the exact threshold; its docs say
+# "a few requests a day is typically enough" and warn that real use can still
+# fall short. One request every 48 hours was below that. So: several real reads
+# a day, against two tables the app itself reads.
 #
 # It has to be an HTTP request from outside; activity inside Postgres (pg_cron
-# and friends) does not count.
+# and friends) does not count, and cannot run while the project is paused.
 #
 # KNOWN LIMIT: GitHub disables scheduled workflows in a repository with no
 # commits for 60 days. If this repo goes quiet for two months the ping stops
-# silently — which is exactly when it is needed. An external pinger
+# silently, which is exactly when it is needed. An external pinger
 # (cron-job.org, UptimeRobot) on the same URL has no such rule and is worth
 # running alongside this one.
 
 on:
   schedule:
-    - cron: '0 6 */2 * *'   # 06:00 UTC every other day (09:00 in Kuwait)
+    # every 6 hours, at :17 rather than :00 (the top of the hour is when GitHub's
+    # scheduler is busiest and most likely to delay or drop a run)
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -30,9 +40,9 @@ jobs:
 
       # The URL and the key are read out of the app's own client so there is
       # one source of truth and no second copy to drift. The anon key is public
-      # by design — it already ships inside the built bundle — and RLS is what
+      # by design (it already ships inside the built bundle) and RLS is what
       # actually protects the data.
-      - name: Ping the REST API
+      - name: Read from the database
         run: |
           set -u
           URL=$(grep -oP "(?<=const SUPABASE_URL = ')[^']+" src/supabaseClient.js || true)
@@ -42,15 +52,20 @@ jobs:
             exit 1
           fi
           echo "Pinging $URL"
-          CODE=$(curl -s -o /tmp/body -w '%{http_code}' --max-time 30 \
-            "$URL/rest/v1/profiles?select=id&limit=1" \
-            -H "apikey: $KEY")
-          echo "HTTP $CODE"
-          head -c 300 /tmp/body; echo
-          # A paused or broken project answers something other than 200. Fail
-          # the job so GitHub's failure email doubles as the alarm.
-          if [ "$CODE" != "200" ]; then
-            echo "::error::Supabase did not answer 200 — the project may be paused."
+          FAIL=0
+          # two tables the app reads: the public landing page content, and profiles
+          for Q in "landing_page_content?select=*&limit=1" "profiles?select=id&limit=1"; do
+            CODE=$(curl -s -o /tmp/body -w '%{http_code}' --max-time 30 \
+              "$URL/rest/v1/$Q" -H "apikey: $KEY" -H "Authorization: Bearer $KEY" || echo "000")
+            echo "$Q -> HTTP $CODE"
+            head -c 200 /tmp/body 2>/dev/null; echo
+            [ "$CODE" = "200" ] || FAIL=1
+          done
+          # A paused or broken project answers something other than 200 (or, once
+          # paused, its address stops resolving at all). Fail the job so GitHub's
+          # failure email doubles as the alarm.
+          if [ "$FAIL" != "0" ]; then
+            echo "::error::Supabase did not answer 200. The project may be paused: restore it from the Supabase dashboard."
             exit 1
           fi
           echo "Project is awake."
